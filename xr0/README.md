@@ -1,5 +1,7 @@
 # Post-training Xiaomi-Robotics-0
 
+The [RoboColiseum 2.0 EEF64 guide](mibot/robocoliseum2/README.md) covers the 64-GPU training job, published inference weights and WebSocket service.
+
 Xiaomi-Robotics-0 (or XR-0) can be efficiently post-trained from [the pre-trained model](https://huggingface.co/XiaomiRobotics/Xiaomi-Robotics-0-Pretrain).
 In the following, we show how we post-train the model to learn a complex manipulation task of packing earphones with 20 hours of data.
 For an overview of the method, see [**the Post-training section**](https://robotics.xiaomi.com/xiaomi-robotics-0.html) on the project page.

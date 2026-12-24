@@ -1,6 +1,8 @@
 # Copyright (C) 2026 Xiaomi Corporation.
+import json
 import math
 import random
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -8,15 +10,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Beta, LogisticNormal
 
-from transformers import Qwen3VLTextConfig
 from transformers.activations import ACT2FN
 from transformers.models.qwen2.modeling_qwen2 import Qwen2RMSNorm, rotate_half
 from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLTextRotaryEmbedding
 
 from mibot.models import MIMODEL
 from mibot.models.VLM.qwen3vl import Qwen3VLForConditionalGeneration
+from mibot.robocoliseum2.contract import validate_model_inputs
+from mibot.robocoliseum2.losses import sample_block_terms
 from mibot.utils.model_utils import auto_cast
-
 
 # ============================================================
 # Helper functions
@@ -416,6 +418,13 @@ class XR0(nn.Module):
         enable_freq: bool = False,
         prefix_mask_prob: float = 0.5,
         async_train: bool = False,
+        strict_inputs: bool = False,
+        base_config_path: Optional[str] = None,
+        vlm_pretrained_path: str = "Qwen/Qwen3-VL-4B-Instruct",
+        attn_implementation: str = "flash_attention_2",
+        loss_reduction: str = "element_mean",
+        block_weights: Optional[Dict[str, float]] = None,
+        mse_coefficient: float = 0.5,
     ):
         super().__init__()
         self.state_shape = state_shape
@@ -428,6 +437,26 @@ class XR0(nn.Module):
         self.freq_coefficient = 1.0 if enable_freq else 0.0
         self.prefix_mask_prob = prefix_mask_prob
         self.async_train = async_train
+        self.strict_inputs = strict_inputs
+        self.base_config_path = base_config_path
+        self.vlm_pretrained_path = vlm_pretrained_path
+        self.attn_implementation = attn_implementation
+        if loss_reduction not in ("element_mean", "sample_block_mean"):
+            raise ValueError("Unknown loss reduction")
+        if loss_reduction == "sample_block_mean" and (
+            enable_freq
+            or async_train
+            or not strict_inputs
+            or tuple(action_shape) != (30, 64)
+        ):
+            raise ValueError(
+                "EEF64 sample/block loss requires strict synchronous inputs and FFT disabled"
+            )
+        if not math.isfinite(mse_coefficient) or mse_coefficient <= 0:
+            raise ValueError("Positive finite MSE coefficient required")
+        self.loss_reduction = loss_reduction
+        self.block_weights = block_weights
+        self.mse_coefficient = mse_coefficient
 
         # Rectified flow timestep sampling distributions
         self.flow_sampling = flow_sampling
@@ -439,9 +468,20 @@ class XR0(nn.Module):
     def _build_model(self) -> None:
         """Instantiate all sub-modules: VLM backbone, DiT head, projectors, and embeddings."""
         # VLM backbone
-        self.vlm = Qwen3VLForConditionalGeneration.from_pretrained(
-            "Qwen/Qwen3-VL-4B-Instruct", attn_implementation="flash_attention_2", dtype=torch.bfloat16
-        ).train()
+        if self.base_config_path is not None:
+            from transformers import Qwen3VLConfig
+
+            raw = json.loads(Path(self.base_config_path).read_text())
+            vlm_config = Qwen3VLConfig.from_dict(raw.get("vlm_config", raw))
+            vlm_config._attn_implementation = self.attn_implementation
+            # The runner must strictly load the full XR0 checkpoint afterwards.
+            self.vlm = Qwen3VLForConditionalGeneration(vlm_config).train()
+        else:
+            self.vlm = Qwen3VLForConditionalGeneration.from_pretrained(
+                self.vlm_pretrained_path,
+                attn_implementation=self.attn_implementation,
+                dtype=torch.bfloat16,
+            ).train()
         self.vlm.model.get_input_embeddings().requires_grad_(False)
         self.vlm.model.visual.gradient_checkpointing_enable()
 
@@ -464,7 +504,7 @@ class XR0(nn.Module):
         self.t_projector = MLPProjector(input_dim=self.dit_hidden_size, output_dim=6 * self.dit_hidden_size, bias=True)
 
         # RoPE for DiT (same config as VLM)
-        self.rotary_emb = Qwen3VLTextRotaryEmbedding(Qwen3VLTextConfig.from_pretrained("Qwen/Qwen3-VL-4B-Instruct"))
+        self.rotary_emb = Qwen3VLTextRotaryEmbedding(self.vlm.config.text_config)
 
         # Sink token prepended to DiT input
         self.sink = nn.Embedding(1, self.dit_hidden_size)
@@ -718,13 +758,15 @@ class XR0(nn.Module):
             - If ``return_loss``: ``{"loss": mse_loss}``
             - Otherwise: predicted action tensor.
         """
+        batch = dict(batch)
         prefix_length = batch.pop("prefix_length", 0)
+
+        # Consume action inputs before forwarding processor tensors to the VLM.
+        action, action_mask, state = self.get_action_input(batch)
 
         # VLM forward with KV-cache
         vlm_outputs = self.vlm(**batch, use_cache=True)
 
-        # Extract action, action_mask, state from batch
-        action, action_mask, state = self.get_action_input(batch)
         action_bs, action_length, _ = action.shape
         _, state_length, _ = state.shape
         q_len = action_length + state_length + 1  # +1 for sink token
@@ -839,6 +881,11 @@ class XR0(nn.Module):
             Tuple of (action, action_mask, state) tensors.
         """
         device = batch["input_ids"].device
+        if self.strict_inputs:
+            validate_model_inputs(
+                batch, state_shape=self.state_shape, action_shape=self.action_shape
+            )
+            return batch.pop("action"), batch.pop("action_mask"), batch.pop("state")
         if "action" in batch:
             action = batch.pop("action")
             action_mask = batch.pop("action_mask", None)
@@ -869,6 +916,25 @@ class XR0(nn.Module):
         Returns:
             Loss dictionary containing the total loss and component terms.
         """
+        if self.loss_reduction == "sample_block_mean":
+            if weight is not None and not torch.all(weight == 1):
+                raise ValueError("Synchronous EEF64 flow weights must be one")
+            numerator, count, diagnostics = sample_block_terms(
+                pred, target, action_mask, block_weights=self.block_weights
+            )
+            if count != pred.shape[0]:
+                raise ValueError(
+                    "Every EEF64 training sample must contain valid supervision"
+                )
+            result = {
+                "loss": self.mse_coefficient * numerator / count,
+                "loss_numerator": self.mse_coefficient * numerator,
+                "valid_samples": count,
+            }
+            for name, values in diagnostics.items():
+                result[f"block_{name}_sum"] = values["sum"]
+                result[f"block_{name}_samples"] = values["samples"]
+            return result
         pred = pred.float()
         target = target.float()
         action_mask = action_mask.bool()
@@ -898,6 +964,6 @@ class XR0(nn.Module):
         else:
             loss_freq = loss_mse * 0.0
 
-        loss = 0.5 * loss_mse + self.freq_coefficient * loss_freq
+        loss = self.mse_coefficient * loss_mse + self.freq_coefficient * loss_freq
 
         return {"loss": loss, "loss_mse": loss_mse, "loss_freq": loss_freq}
